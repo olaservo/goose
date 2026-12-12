@@ -1421,7 +1421,10 @@ impl CliSession {
                                         ProgramStatus::Blocked(BlockedKind::Permission),
                                         Some(&confirmation_request.tool_name),
                                     );
-                                    let permission = prompt_tool_confirmation(&confirmation_request)?;
+                                    let permission = prompt_tool_confirmation(
+                                        &confirmation_request,
+                                        oi_kit_agent::tool_approval::confirmation_keeps_always(&message),
+                                    )?;
                                     program_status::report(ProgramStatus::Working, None);
                                     permission
                                 } else {
@@ -2289,7 +2292,10 @@ fn emit_stream_event(event: &StreamEvent) {
 }
 
 /// Prompt user for tool call confirmation, returns the Permission selected
-fn prompt_tool_confirmation(request: &ToolConfirmationRequest) -> Result<Permission> {
+fn prompt_tool_confirmation(
+    request: &ToolConfirmationRequest,
+    keeps_always: bool,
+) -> Result<Permission> {
     output::hide_thinking();
     output::emit_attention_bell();
 
@@ -2311,6 +2317,21 @@ fn prompt_tool_confirmation(request: &ToolConfirmationRequest) -> Result<Permiss
                 Permission::AlwaysAllow,
                 "Always Allow",
                 "Always allow the tool call",
+            )
+            .item(Permission::DenyOnce, "Deny", "Deny the tool call")
+            .item(
+                Permission::Cancel,
+                "Cancel",
+                "Cancel the AI response and tool call",
+            )
+            .interact()
+    } else if keeps_always {
+        cliclack::select(prompt)
+            .item(Permission::AllowOnce, "Allow", "Allow the tool call once")
+            .item(
+                Permission::AlwaysAllow,
+                "Always Allow",
+                "Allow it once and keep the approval described above",
             )
             .item(Permission::DenyOnce, "Deny", "Deny the tool call")
             .item(

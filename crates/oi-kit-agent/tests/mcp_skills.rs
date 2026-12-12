@@ -27,8 +27,8 @@ use oi_kit_agent::{
         SkillOperation, SkillSource, LOAD_SKILL_TOOL_NAME,
     },
     tool_approval::{
-        confirmation_response_message, ApprovalDecision, ApprovalGate, ToolApproval,
-        ToolApprovalOperation,
+        confirmation_keeps_always, confirmation_response_message, ApprovalDecision, ApprovalGate,
+        ToolApproval, ToolApprovalOperation,
     },
 };
 use oi_kit_provider_types::conversation::message::{
@@ -1190,4 +1190,56 @@ async fn skill_uris_that_share_a_prefix_each_need_consent() {
     .await;
 
     assert!(gated.iter().all(Option::is_some), "{gated:?}");
+}
+
+/// The confirmation request the approval operation raises for `messages`.
+async fn confirmation(
+    approval: &ToolApprovalOperation<'static, ()>,
+    messages: Vec<Message>,
+) -> Message {
+    let OperationResult::Applied(step) = Operation::<(), ConversationEffect>::run(
+        approval,
+        &(),
+        &conversation(messages),
+        &emitter(),
+    )
+    .await
+    .unwrap() else {
+        panic!("the call should be checked");
+    };
+    let ConversationEffect::AppendMessage(request) = &step.effects[0] else {
+        panic!("expected a confirmation request");
+    };
+    request.clone()
+}
+
+#[tokio::test]
+async fn a_confirmation_says_whether_always_allow_keeps_anything() {
+    let host = Arc::new(AllowAll::default());
+
+    let (kept, _) = operation_keeping_approvals(SkillClient::new());
+    let skills = Arc::new(kept);
+    let approval = ToolApprovalOperation::new(host.clone()).with_gate(skills.clone());
+    let (mut messages, _) = loaded(&skills, vec![], "load", "acme::billing").await;
+    messages.push(tool("shell", "shell"));
+    assert!(confirmation_keeps_always(
+        &confirmation(&approval, messages).await
+    ));
+
+    let (dynamic, _) = operation_keeping_approvals(SkillClient::new().dynamic());
+    let skills = Arc::new(dynamic);
+    let approval = ToolApprovalOperation::new(host.clone()).with_gate(skills.clone());
+    let (mut messages, _) = loaded(&skills, vec![], "load", "acme::billing").await;
+    messages.push(tool("shell", "shell"));
+    assert!(!confirmation_keeps_always(
+        &confirmation(&approval, messages).await
+    ));
+
+    let skills = Arc::new(operation(SkillClient::new()));
+    let approval = ToolApprovalOperation::new(host).with_gate(skills.clone());
+    let (mut messages, _) = loaded(&skills, vec![], "load", "acme::billing").await;
+    messages.push(tool("shell", "shell"));
+    assert!(!confirmation_keeps_always(
+        &confirmation(&approval, messages).await
+    ));
 }

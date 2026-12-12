@@ -21,6 +21,18 @@ const SEEN: &str = "seen";
 /// Marks a confirmation request a gate raised, so its answer allows that call
 /// alone even after the session is reloaded.
 const CONFIRM_ONCE: &str = "confirm_once";
+/// Marks a gated confirmation whose gate keeps something for "always allow".
+const KEEPS_ALWAYS: &str = "keeps_always";
+
+/// Whether "always allow" on this confirmation request keeps a decision. A
+/// host offers that choice on a gated confirmation only when it does.
+pub fn confirmation_keeps_always(message: &Message) -> bool {
+    message
+        .metadata
+        .operation_note(APPROVAL_OPERATION, KEEPS_ALWAYS)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
 
 pub const DEFAULT_DECLINED_MESSAGE: &str = "The user declined to run this tool.";
 
@@ -77,6 +89,16 @@ pub trait ApprovalGate<S>: MaybeSend + MaybeSync {
         _request: &ToolRequest,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Whether `always_allowed` would record anything for `request`.
+    async fn keeps_always(
+        &self,
+        _session: &S,
+        _conversation: &Conversation,
+        _request: &ToolRequest,
+    ) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -212,6 +234,16 @@ impl<'a, S> ToolApprovalOperation<'a, S> {
                         CONFIRM_ONCE,
                         serde_json::Value::Bool(true),
                     );
+                    for gate in &self.gates {
+                        if gate.keeps_always(session, conversation, request).await? {
+                            message.metadata.set_operation_note(
+                                APPROVAL_OPERATION,
+                                KEEPS_ALWAYS,
+                                serde_json::Value::Bool(true),
+                            );
+                            break;
+                        }
+                    }
                     effects.push(message);
                 }
                 (ApprovalDecision::Allow, None) => seen.push(request.id.as_str()),

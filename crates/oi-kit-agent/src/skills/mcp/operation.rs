@@ -943,7 +943,7 @@ where
                 None => (acting && self.host.requires_confirmation(session, request)).then(|| {
                     let scope = if keeps_approvals && !approvable.is_empty() {
                         format!(
-                            "Allowing it covers this call alone. Choosing always allow approves {} as they are now: calls made under them then run without this prompt until any of their files changes.",
+                            "Allowing it covers this call alone. Choosing always allow approves {} with the files served now. Calls made under an approved skill run without this prompt until one of its files changes.",
                             origin_list(approvable.iter().copied())
                         )
                     } else {
@@ -970,6 +970,43 @@ where
         let Some(store) = self.host.approvals() else {
             return Ok(());
         };
+        for skill in self.approvable(session, conversation, request).await? {
+            if let Some(files) = approval_binding(&skill) {
+                store
+                    .approve(&skill.extension_name, &skill.uri, files)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn keeps_always(
+        &self,
+        session: &S,
+        conversation: &Conversation,
+        request: &ToolRequest,
+    ) -> Result<bool> {
+        Ok(self.host.approvals().is_some()
+            && !self
+                .approvable(session, conversation, request)
+                .await?
+                .is_empty())
+    }
+}
+
+impl<S, C: ExtensionSpec> McpSkillsOperation<'_, S, C>
+where
+    S: Send + Sync + 'static,
+{
+    /// The skills "always allow" on `request` would approve: the skill a load
+    /// names, or for any other call the active skills. Dynamic skills have
+    /// nothing to bind an approval to and are left out.
+    async fn approvable(
+        &self,
+        session: &S,
+        conversation: &Conversation,
+        request: &ToolRequest,
+    ) -> Result<Vec<SkillRecord>> {
         let active = activations(conversation);
         let skills: Vec<SkillRecord> = match mcp_load_name(request) {
             Some(name) => {
@@ -977,10 +1014,10 @@ where
                     .iter()
                     .any(|activation| names_path_of(&name, &activation.published_name).is_some())
                 {
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 let Some(lease) = self.lease(session).await else {
-                    return Ok(());
+                    return Ok(Vec::new());
                 };
                 let records = self.records(&lease, &active).await;
                 let catalog = sorted(merge_skill_entries(
@@ -998,14 +1035,10 @@ where
                 .map(|activation| activation.skill)
                 .collect(),
         };
-        for skill in skills {
-            if let Some(files) = approval_binding(&skill) {
-                store
-                    .approve(&skill.extension_name, &skill.uri, files)
-                    .await?;
-            }
-        }
-        Ok(())
+        Ok(skills
+            .into_iter()
+            .filter(|skill| approval_binding(skill).is_some())
+            .collect())
     }
 }
 
