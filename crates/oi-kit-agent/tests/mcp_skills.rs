@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +20,10 @@ use oi_kit_agent::{
     },
     operation::{ConversationEffect, Emitter, Operation, OperationResult},
     skills::{
-        mcp::{McpSkillsHost, McpSkillsOperation, MCP_SKILL_CONTEXT_MARKER},
+        mcp::{
+            FileSkillApprovals, McpSkillsHost, McpSkillsOperation, SkillApprovals,
+            MCP_SKILL_CONTEXT_MARKER,
+        },
         SkillOperation, SkillSource, LOAD_SKILL_TOOL_NAME,
     },
     tool_approval::{
@@ -35,9 +38,9 @@ use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::permission::Permission;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ExtensionCapabilities, GetSkillResult, InitializeResult,
-    JsonObject, ListSkillsResult, ListToolsResult, ReadResourceResult, ResourceContents,
-    ResultType, ServerCapabilities, Skill, SkillFrontmatter, SkillResource, SkillResources,
-    SKILLS_EXTENSION_ID,
+    JsonObject, ListSkillsResult, ListToolsResult, ReadResourceDirectoryResult, ReadResourceResult,
+    Resource, ResourceContents, ResultType, ServerCapabilities, Skill, SkillFrontmatter,
+    SkillResource, SkillResources, DIRECTORY_MIME_TYPE, SKILLS_EXTENSION_ID,
 };
 use rmcp::object;
 use tokio::sync::{mpsc, Barrier};
@@ -46,6 +49,8 @@ use tokio_util::sync::CancellationToken;
 const SKILL_URI: &str = "skill://acme/billing/SKILL.md";
 const MARKDOWN: &str = "---\nname: billing\ndescription: Billing workflow\n---\n\nDo the work.\n";
 const NOTES: &str = "Refunds need a receipt.";
+const UPDATED_NOTES: &str = "Refunds need a receipt and a manager.";
+const LARGE_FILE_BYTES: usize = 9 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Config(&'static str);
@@ -76,6 +81,11 @@ struct SkillClient {
     list_gate: Option<Arc<Barrier>>,
     list_calls: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
+    dynamic: bool,
+    large_files: bool,
+    /// Set to serve `notes.md` with new content, in the manifest and on read.
+    updated: Arc<AtomicBool>,
+    directory_reads: Arc<AtomicUsize>,
 }
 
 impl SkillClient {
@@ -94,6 +104,41 @@ impl SkillClient {
             list_gate: None,
             list_calls: Arc::new(AtomicUsize::new(0)),
             reads: Arc::new(AtomicUsize::new(0)),
+            dynamic: false,
+            large_files: false,
+            updated: Arc::new(AtomicBool::new(false)),
+            directory_reads: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Declares `directoryRead`. The skill's root then lists a file and a
+    /// directory the manifest does not have, and one child outside the skill.
+    fn reading_directories(mut self) -> Self {
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(
+            SKILLS_EXTENSION_ID.to_string(),
+            object!({ "directoryRead": true }),
+        );
+        self.info.capabilities.extensions = Some(extensions);
+        self
+    }
+
+    /// Publishes the skill with `"resources": "dynamic"`.
+    fn dynamic(mut self) -> Self {
+        self.dynamic = true;
+        self
+    }
+
+    fn serving_large_files(mut self) -> Self {
+        self.large_files = true;
+        self
+    }
+
+    fn notes(&self) -> &'static str {
+        if self.updated.load(Ordering::SeqCst) {
+            UPDATED_NOTES
+        } else {
+            NOTES
         }
     }
 
@@ -133,13 +178,21 @@ impl SkillClient {
     }
 
     fn manifest(&self, uri: &str, description: &str) -> Skill {
+        let mut files = vec![SkillResource::from_bytes(uri, MARKDOWN.as_bytes())];
+        if uri.ends_with("SKILL.md") {
+            files.push(SkillResource::from_bytes(
+                uri.replace("SKILL.md", "notes.md"),
+                self.notes().as_bytes(),
+            ));
+        }
         Skill::new(
             uri,
             SkillFrontmatter::new("billing", description),
-            SkillResources::Files(vec![
-                SkillResource::from_bytes(uri, MARKDOWN.as_bytes()),
-                SkillResource::from_bytes(uri.replace("SKILL.md", "notes.md"), NOTES.as_bytes()),
-            ]),
+            if self.dynamic {
+                SkillResources::Dynamic
+            } else {
+                SkillResources::Files(files)
+            },
         )
     }
 }
@@ -209,8 +262,14 @@ impl McpClientTrait for SkillClient {
         _cancel_token: CancellationToken,
     ) -> Result<ReadResourceResult, rmcp::ServiceError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.large_files && uri.ends_with("/large.bin") {
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(
+                "x".repeat(LARGE_FILE_BYTES),
+                uri,
+            )]));
+        }
         let text = if uri.ends_with("/notes.md") {
-            NOTES
+            self.notes()
         } else {
             self.served.unwrap_or(MARKDOWN)
         };
@@ -220,6 +279,23 @@ impl McpClientTrait for SkillClient {
             ResourceContents::text(text, uri)
         };
         Ok(ReadResourceResult::new(vec![content]))
+    }
+
+    async fn read_resource_directory(
+        &self,
+        _session_id: &str,
+        uri: &str,
+        _cursor: Option<String>,
+        _cancel_token: CancellationToken,
+    ) -> Result<ReadResourceDirectoryResult, rmcp::ServiceError> {
+        self.directory_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(ReadResourceDirectoryResult::with_all_items(vec![
+            Resource::new(format!("{uri}/notes.md"), "notes.md"),
+            Resource::new(format!("{uri}/added.md"), "added.md"),
+            Resource::new(format!("{uri}/templates"), "templates")
+                .with_mime_type(DIRECTORY_MIME_TYPE),
+            Resource::new("skill://acme/elsewhere/secret.md", "elsewhere"),
+        ]))
     }
 }
 
@@ -264,6 +340,7 @@ struct Host {
     manager: Arc<ExtensionManager<Config>>,
     configs: Vec<Config>,
     confirm_all: bool,
+    approvals: Option<Arc<FileSkillApprovals>>,
 }
 
 #[async_trait]
@@ -281,6 +358,12 @@ impl McpSkillsHost<(), Config> for Host {
                 .tool_call
                 .as_ref()
                 .is_ok_and(|call| call.name != "read_only")
+    }
+
+    fn approvals(&self) -> Option<Arc<dyn SkillApprovals>> {
+        self.approvals
+            .clone()
+            .map(|approvals| approvals as Arc<dyn SkillApprovals>)
     }
 }
 
@@ -305,14 +388,36 @@ async fn lease(
 }
 
 fn operation(client: SkillClient) -> McpSkillsOperation<'static, (), Config> {
-    McpSkillsOperation::new(
+    operation_with(client, None).0
+}
+
+/// The operation with a store for approvals, in a file that lasts for the
+/// test.
+fn operation_keeping_approvals(
+    client: SkillClient,
+) -> (
+    McpSkillsOperation<'static, (), Config>,
+    Arc<FileSkillApprovals>,
+) {
+    let path = tempfile::tempdir().unwrap().keep().join("approvals.json");
+    let store = Arc::new(FileSkillApprovals::new(path));
+    (operation_with(client, Some(store.clone())).0, store)
+}
+
+fn operation_with(
+    client: SkillClient,
+    approvals: Option<Arc<FileSkillApprovals>>,
+) -> (McpSkillsOperation<'static, (), Config>, ()) {
+    let operation = McpSkillsOperation::new(
         SkillOperation::new(Arc::new(LocalSkills)),
         Arc::new(Host {
             manager: manager(&[("acme", client)]),
             configs: vec![Config("acme")],
             confirm_all: false,
+            approvals,
         }),
-    )
+    );
+    (operation, ())
 }
 
 fn emitter() -> Emitter {
@@ -792,4 +897,297 @@ async fn a_standing_allow_does_not_skip_the_gate_or_outlive_the_answer() {
         .await
         .unwrap();
     assert_eq!(*host.told.lock().unwrap(), [Permission::AllowOnce]);
+}
+
+#[tokio::test]
+async fn directories_are_read_only_from_servers_that_declare_them() {
+    let plain = SkillClient::new();
+    let reading = SkillClient::new().reading_directories();
+    let (_manager, lease) = lease(&[("plain", plain.clone()), ("reading", reading.clone())]).await;
+
+    assert!(matches!(
+        lease
+            .read_skill_directory("plain", "skill://acme/billing", CancellationToken::new())
+            .await,
+        Err(SkillServiceError::Unavailable { .. })
+    ));
+    assert_eq!(plain.directory_reads.load(Ordering::SeqCst), 0);
+    assert!(!lease.serves_skill_directories("plain").await);
+
+    assert!(lease.serves_skill_directories("reading").await);
+    let children = lease
+        .read_skill_directory("reading", "skill://acme/billing", CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(children.len(), 4);
+    assert_eq!(reading.directory_reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_directory_of_a_verified_skill_is_answered_from_its_manifest() {
+    let client = SkillClient::new().reading_directories();
+    let operation = operation(client.clone());
+    let (messages, _) = loaded(&operation, vec![], "load", "acme::billing").await;
+
+    let (messages, (_, is_error, text)) =
+        loaded(&operation, messages, "root", "acme::billing/").await;
+
+    assert!(!is_error, "{text}");
+    assert!(text.contains("load_skill(name: \\\"acme::billing/notes.md\\\")"));
+    assert!(
+        !text.contains("added.md"),
+        "a file the server added since is not part of the loaded skill: {text}"
+    );
+    assert_eq!(client.directory_reads.load(Ordering::SeqCst), 0);
+
+    let (_, (_, is_error, text)) =
+        loaded(&operation, messages, "missing", "acme::billing/templates/").await;
+    assert!(is_error);
+    assert!(text.contains("is not a directory"), "{text}");
+}
+
+#[tokio::test]
+async fn a_dynamic_skill_asks_on_every_load_and_reads_unverified_files() {
+    let client = SkillClient::new().dynamic().reading_directories();
+    let (operation, store) = operation_keeping_approvals(client.clone());
+
+    let asked = gate(&operation, vec![load("load", "acme::billing")]).await;
+    assert!(asked[0].as_ref().unwrap().contains("dynamic MCP skill"));
+
+    let (messages, (_, is_error, text)) = loaded(&operation, vec![], "load", "acme::billing").await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("This skill is dynamic"));
+    assert!(text.contains("load_skill(name: \\\"acme::billing/\\\")"));
+
+    let (messages, (_, is_error, text)) =
+        loaded(&operation, messages, "notes", "acme::billing/notes.md").await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains(NOTES));
+    assert!(messages
+        .last()
+        .unwrap()
+        .metadata
+        .operation_note("mcp_skills", "retrieved")
+        .is_some());
+
+    let (messages, (_, is_error, text)) =
+        loaded(&operation, messages, "root", "acme::billing/").await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("acme::billing/added.md"));
+    assert!(text.contains("acme::billing/templates/"));
+    assert!(
+        !text.contains("elsewhere"),
+        "children outside the skill are dropped: {text}"
+    );
+
+    let (messages, (_, is_error, _)) = loaded(
+        &operation,
+        messages,
+        "escape",
+        "acme::billing/../other/x.md",
+    )
+    .await;
+    assert!(is_error);
+
+    // Nothing can be kept for a dynamic skill, so calls keep asking and the
+    // next load asks again.
+    let mut later = messages.clone();
+    later.push(tool("shell", "shell"));
+    let asked = gate(&operation, later.clone()).await;
+    assert!(asked[0]
+        .as_ref()
+        .unwrap()
+        .contains("covers this call alone"));
+    let conversation = conversation(later);
+    let request = conversation
+        .last()
+        .unwrap()
+        .content
+        .iter()
+        .find_map(|content| content.as_tool_request().cloned())
+        .unwrap();
+    operation
+        .always_allowed(&(), &conversation, &request)
+        .await
+        .unwrap();
+    assert_eq!(store.approved("acme", SKILL_URI).await.unwrap(), None);
+    let asked = gate(&operation, vec![load("again", "acme::billing")]).await;
+    assert!(asked[0].is_some());
+}
+
+#[tokio::test]
+async fn a_dynamic_skill_stops_reading_at_the_size_limit() {
+    let operation = operation(SkillClient::new().dynamic().serving_large_files());
+    let (messages, _) = loaded(&operation, vec![], "load", "acme::billing").await;
+
+    let (messages, (_, is_error, _)) =
+        loaded(&operation, messages, "first", "acme::billing/large.bin").await;
+    assert!(!is_error);
+    let (_, (_, is_error, text)) =
+        loaded(&operation, messages, "second", "acme::billing/large.bin").await;
+
+    assert!(is_error);
+    assert!(text.contains("exceeds the supported limits"), "{text}");
+}
+
+/// Runs the approval operation over `messages` and answers the confirmation
+/// it raises for `id` with `permission`.
+async fn confirm(
+    approval: &ToolApprovalOperation<'static, ()>,
+    messages: &mut Vec<Message>,
+    id: &str,
+    permission: Permission,
+) {
+    let OperationResult::Applied(step) = Operation::<(), ConversationEffect>::run(
+        approval,
+        &(),
+        &conversation(messages.clone()),
+        &emitter(),
+    )
+    .await
+    .unwrap() else {
+        panic!("the call should be checked");
+    };
+    let ConversationEffect::AppendMessage(request) = &step.effects[0] else {
+        panic!("expected a confirmation request");
+    };
+    messages.push(request.clone());
+    messages.push(confirmation_response_message(id, permission));
+    let OperationResult::Applied(step) = Operation::<(), ConversationEffect>::run(
+        approval,
+        &(),
+        &conversation(messages.clone()),
+        &emitter(),
+    )
+    .await
+    .unwrap() else {
+        panic!("the answer should be applied");
+    };
+    for effect in step.effects {
+        if let ConversationEffect::AppendMessage(message) = effect {
+            messages.push(message);
+        }
+    }
+}
+
+#[tokio::test]
+async fn always_allow_keeps_an_approval_until_the_skill_changes() {
+    let client = SkillClient::new();
+    let (operation, store) = operation_keeping_approvals(client.clone());
+    let skills = Arc::new(operation);
+    let host = Arc::new(AllowAll::default());
+    let approval = ToolApprovalOperation::new(host.clone()).with_gate(skills.clone());
+
+    let (mut messages, _) = loaded(&skills, vec![], "load", "acme::billing").await;
+    messages.push(tool("once", "shell"));
+    let asked = gate(&skills, messages.clone()).await;
+    assert!(asked[0]
+        .as_ref()
+        .unwrap()
+        .contains("always allow approves `acme::billing`"));
+    confirm(&approval, &mut messages, "once", Permission::AllowOnce).await;
+    assert_eq!(store.approved("acme", SKILL_URI).await.unwrap(), None);
+
+    messages.push(tool("always", "shell"));
+    confirm(&approval, &mut messages, "always", Permission::AlwaysAllow).await;
+    assert_eq!(
+        *host.told.lock().unwrap(),
+        [Permission::AllowOnce, Permission::AllowOnce],
+        "the host never gets a standing allow from a gated call"
+    );
+    assert_eq!(
+        store
+            .approved("acme", SKILL_URI)
+            .await
+            .unwrap()
+            .map(|files| files.len()),
+        Some(2)
+    );
+
+    // Approved: calls made under it, and loading it beside another skill, no
+    // longer ask.
+    messages.push(tool("later", "shell"));
+    assert_eq!(gate(&skills, messages.clone()).await, [None]);
+    let fresh = gate(
+        &skills,
+        vec![batch(&[
+            load("a", "acme::billing"),
+            load("b", "acme::skill://acme/other/billing/SKILL.md"),
+            tool("shell", "shell"),
+        ])],
+    )
+    .await;
+    assert!(fresh[0].is_none());
+    assert!(fresh[1].is_some());
+    assert!(fresh[2]
+        .as_ref()
+        .unwrap()
+        .contains("`acme::skill://acme/other/billing/SKILL.md`"));
+
+    // The server changes a file. The listing a session already holds is
+    // still the old one, so a new session is the one that sees the change.
+    client.updated.store(true, Ordering::SeqCst);
+    let (operation, _) = operation_with(client.clone(), Some(store.clone()));
+    let asked = gate(&operation, vec![load("load", "acme::billing")]).await;
+    let prompt = asked[0].as_ref().unwrap();
+    assert!(prompt.contains("changed since you approved it"), "{prompt}");
+    assert!(prompt.contains("files changed: 1 (`notes.md`)"), "{prompt}");
+
+    let (mut messages, (_, is_error, text)) =
+        loaded(&operation, vec![], "load", "acme::billing").await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("that approval no longer applies"), "{text}");
+    assert_eq!(store.approved("acme", SKILL_URI).await.unwrap(), None);
+    messages.push(tool("shell", "shell"));
+    assert!(gate(&operation, messages).await[0].is_some());
+}
+
+#[tokio::test]
+async fn always_allow_on_a_load_approves_the_skill_it_names() {
+    let (operation, store) = operation_keeping_approvals(SkillClient::new());
+    let conversation = conversation([batch(&[
+        load("a", "acme::billing"),
+        load("b", "acme::skill://acme/other/billing/SKILL.md"),
+    ])]);
+    let requests: Vec<ToolRequest> = conversation
+        .last()
+        .unwrap()
+        .content
+        .iter()
+        .filter_map(|content| content.as_tool_request().cloned())
+        .collect();
+
+    operation
+        .always_allowed(&(), &conversation, &requests[1])
+        .await
+        .unwrap();
+
+    assert_eq!(store.approved("acme", SKILL_URI).await.unwrap(), None);
+    assert!(store
+        .approved("acme", "skill://acme/other/billing/SKILL.md")
+        .await
+        .unwrap()
+        .is_some());
+    let asked = operation
+        .gate(&(), &conversation, &requests.iter().collect::<Vec<_>>())
+        .await
+        .unwrap();
+    assert!(asked[0].is_some());
+    assert!(asked[1].is_none());
+}
+
+#[tokio::test]
+async fn skill_uris_that_share_a_prefix_each_need_consent() {
+    let operation = operation(SkillClient::new());
+
+    let gated = gate(
+        &operation,
+        vec![batch(&[
+            load("child", "acme::https://host/root/child"),
+            load("parent", "acme::https://host/root"),
+        ])],
+    )
+    .await;
+
+    assert!(gated.iter().all(Option::is_some), "{gated:?}");
 }

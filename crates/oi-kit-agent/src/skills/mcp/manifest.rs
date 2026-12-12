@@ -109,7 +109,7 @@ impl std::fmt::Display for SkillLoadError {
             }
             Self::DynamicSkill { name } => write!(
                 f,
-                "Skill '{name}' is dynamic and Goose cannot verify its content."
+                "Skill '{name}' is dynamic, so it has no manifest of files."
             ),
             Self::InvalidEntry { uri, reason } => {
                 write!(f, "Skill entry '{uri}' is invalid: {reason}.")
@@ -512,6 +512,9 @@ fn mcp_source_entry(skill: &SkillRecord, published_name: &str) -> SourceEntry {
         Value::String(skill.extension_name.clone()),
     );
     properties.insert("skillUri".to_string(), Value::String(skill.uri.clone()));
+    if skill.resources == SkillResources::Dynamic {
+        properties.insert("dynamic".to_string(), Value::Bool(true));
+    }
     properties.insert(
         "frontmatter".to_string(),
         Value::Object(skill.frontmatter.clone()),
@@ -544,7 +547,7 @@ fn labelled_description(skill: &SkillRecord, collision: bool) -> String {
         prompt_text(&skill.extension_name),
         if collision { ", name collision" } else { "" },
         if skill.resources == SkillResources::Dynamic {
-            ", dynamic: goose cannot load it"
+            ", dynamic: unverified content, each load needs approval"
         } else {
             ""
         },
@@ -552,30 +555,35 @@ fn labelled_description(skill: &SkillRecord, collision: bool) -> String {
     )
 }
 
-/// Supporting files as `load_skill` paths, in manifest order: only those that
-/// resolve back to the listed URI, so every advertised path is one goose can
-/// read.
-pub fn relative_supporting_files(skill: &SkillRecord) -> Vec<String> {
-    let SkillResources::Files(files) = &skill.resources else {
-        return Vec::new();
-    };
-    let root = match skill.uri.strip_prefix("skill://") {
+/// The skill's root directory with a trailing slash, which every file of the
+/// skill starts with.
+fn skill_root(skill: &SkillRecord) -> Option<String> {
+    match skill.uri.strip_prefix("skill://") {
         Some(_) => skill.uri.strip_suffix("SKILL.md").map(str::to_string),
         None => Url::parse(&skill.uri)
             .and_then(|uri| uri.join("./"))
             .ok()
             .map(String::from),
-    };
-    let Some(root) = root else {
+    }
+}
+
+/// `uri` as a `load_skill` path: only when it resolves back to the same URI,
+/// so every advertised path is one goose can read.
+fn relative_path(skill: &SkillRecord, uri: &str) -> Option<String> {
+    let root = skill_root(skill)?;
+    let relative = uri.strip_prefix(root.as_str())?;
+    (resolve_relative_uri(skill, relative).ok()? == uri).then(|| relative.to_string())
+}
+
+/// Supporting files as `load_skill` paths, in manifest order.
+pub fn relative_supporting_files(skill: &SkillRecord) -> Vec<String> {
+    let SkillResources::Files(files) = &skill.resources else {
         return Vec::new();
     };
     files
         .iter()
         .filter(|file| file.uri != skill.uri)
-        .filter_map(|file| {
-            let relative = file.uri.strip_prefix(root.as_str())?;
-            (resolve_relative_uri(skill, relative).ok()? == file.uri).then(|| relative.to_string())
-        })
+        .filter_map(|file| relative_path(skill, &file.uri))
         .collect()
 }
 
@@ -583,13 +591,204 @@ pub fn is_mcp_skill(skill: &SourceEntry) -> bool {
     skill.source_type == SourceType::McpSkill
 }
 
-pub fn ensure_loadable(skill: &SkillRecord) -> Result<(), SkillLoadError> {
-    match skill.resources {
-        SkillResources::Files(_) => Ok(()),
-        SkillResources::Dynamic => Err(SkillLoadError::DynamicSkill {
-            name: skill.name.clone(),
-        }),
+pub fn is_dynamic(skill: &SkillRecord) -> bool {
+    skill.resources == SkillResources::Dynamic
+}
+
+/// Whether `uri` is the skill's `SKILL.md` or lies in its directory. A dynamic
+/// skill has no manifest, so this is all that bounds its reads.
+pub fn is_within_skill(skill: &SkillRecord, uri: &str) -> bool {
+    resource_is_within_skill(&skill.uri, uri)
+}
+
+/// The URI of the directory at `path` under the skill's root, written without
+/// a trailing slash. An empty path is the root.
+pub fn directory_uri(skill: &SkillRecord, path: &str) -> Result<String, SkillLoadError> {
+    if path.is_empty() {
+        return skill_root(skill)
+            .map(|root| root.trim_end_matches('/').to_string())
+            .ok_or_else(|| SkillLoadError::InvalidEntry {
+                uri: skill.uri.clone(),
+                reason: "skill URI has no directory".to_string(),
+            });
     }
+    resolve_relative_uri(skill, path)
+}
+
+/// One child of a skill directory, as a path from the skill's root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryChild {
+    pub path: String,
+    pub is_directory: bool,
+}
+
+/// The direct children of the directory at `path`, answered from the held
+/// manifest. `None` when the manifest has no file under `path`.
+pub fn manifest_children(skill: &SkillRecord, path: &str) -> Option<Vec<DirectoryChild>> {
+    let SkillResources::Files(files) = &skill.resources else {
+        return None;
+    };
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    let mut children: Vec<DirectoryChild> = Vec::new();
+    for file in files {
+        let Some(relative) = relative_path(skill, &file.uri) else {
+            continue;
+        };
+        let Some(rest) = relative.strip_prefix(prefix.as_str()) else {
+            continue;
+        };
+        let (name, is_directory) = match rest.split_once('/') {
+            Some((directory, _)) => (directory, true),
+            None => (rest, false),
+        };
+        let child = DirectoryChild {
+            path: format!("{prefix}{name}"),
+            is_directory,
+        };
+        if !children.contains(&child) {
+            children.push(child);
+        }
+    }
+    (!children.is_empty()).then_some(children)
+}
+
+/// The children a server listed for the directory `directory`, kept only when
+/// they are direct children inside the skill. The path comes from the URI, not
+/// from the server's `name`.
+pub fn served_children(
+    skill: &SkillRecord,
+    directory: &str,
+    resources: &[rmcp::model::Resource],
+) -> Vec<DirectoryChild> {
+    let prefix = format!("{directory}/");
+    let mut children: Vec<DirectoryChild> = Vec::new();
+    for resource in resources {
+        let Some(name) = resource.uri.strip_prefix(prefix.as_str()) else {
+            continue;
+        };
+        if name.is_empty() || name.contains('/') || !is_within_skill(skill, &resource.uri) {
+            continue;
+        }
+        let Some(path) = relative_path(skill, &resource.uri) else {
+            continue;
+        };
+        let child = DirectoryChild {
+            path,
+            is_directory: resource.mime_type.as_deref() == Some(rmcp::model::DIRECTORY_MIME_TYPE),
+        };
+        if !children.contains(&child) {
+            children.push(child);
+        }
+    }
+    children
+}
+
+/// One file of the set a per-skill approval is bound to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ApprovedFile {
+    pub uri: String,
+    pub digest: String,
+}
+
+/// What an approval of `skill` binds to: every file's URI and digest. A
+/// dynamic skill has no such set and cannot be approved.
+pub fn approval_binding(skill: &SkillRecord) -> Option<Vec<ApprovedFile>> {
+    let SkillResources::Files(files) = &skill.resources else {
+        return None;
+    };
+    let mut binding: Vec<ApprovedFile> = files
+        .iter()
+        .map(|file| ApprovedFile {
+            uri: file.uri.clone(),
+            digest: file.digest.clone(),
+        })
+        .collect();
+    binding.sort();
+    Some(binding)
+}
+
+/// How `skill` differs from the files the user approved, for the prompt that
+/// asks them again.
+pub fn change_summary(approved: &[ApprovedFile], skill: &SkillRecord) -> String {
+    let current = approval_binding(skill).unwrap_or_default();
+    let label =
+        |uri: &str| context_label(&relative_path(skill, uri).unwrap_or_else(|| uri.to_string()));
+    let digest_in = |files: &[ApprovedFile], uri: &str| {
+        files
+            .iter()
+            .find(|file| file.uri == uri)
+            .map(|file| file.digest.clone())
+    };
+    let mut changed = Vec::new();
+    let mut added = Vec::new();
+    for file in &current {
+        match digest_in(approved, &file.uri) {
+            Some(digest) if digest == file.digest => {}
+            Some(_) if file.uri == skill.uri => {}
+            Some(_) => changed.push(label(&file.uri)),
+            None => added.push(label(&file.uri)),
+        }
+    }
+    let removed: Vec<String> = approved
+        .iter()
+        .filter(|file| digest_in(&current, &file.uri).is_none())
+        .map(|file| label(&file.uri))
+        .collect();
+    let listed = |verb: &str, files: &[String]| {
+        const SHOWN: usize = 5;
+        let mut text = format!("{verb} {}", files.len());
+        text.push_str(&format!(
+            " ({}",
+            files
+                .iter()
+                .take(SHOWN)
+                .map(|file| format!("`{file}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        if files.len() > SHOWN {
+            text.push_str(&format!(", and {} more", files.len() - SHOWN));
+        }
+        text.push(')');
+        text
+    };
+    let mut parts = Vec::new();
+    if digest_in(approved, &skill.uri) != digest_in(&current, &skill.uri) {
+        parts.push("its instructions (SKILL.md) changed".to_string());
+    }
+    for (verb, files) in [
+        ("changed", &changed),
+        ("added", &added),
+        ("removed", &removed),
+    ] {
+        if !files.is_empty() {
+            parts.push(listed(&format!("files {verb}:"), files));
+        }
+    }
+    if parts.is_empty() {
+        "its file list changed".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// The length in bytes of what a server returned for one file.
+pub fn content_len(content: &ResourceContents) -> Option<u64> {
+    let len = match content {
+        ResourceContents::TextResourceContents { text, .. } => text.len(),
+        ResourceContents::BlobResourceContents { blob, .. } => {
+            base64::engine::general_purpose::STANDARD
+                .decode(blob)
+                .ok()?
+                .len()
+        }
+        _ => return None,
+    };
+    Some(u64::try_from(len).unwrap_or(u64::MAX))
 }
 
 pub fn listed_file<'a>(
@@ -715,8 +914,20 @@ pub fn skill_markdown_body(markdown: &str) -> Option<&str> {
     split_skill_markdown(markdown).map(|(_, body)| body)
 }
 
+/// A dynamic skill publishes no digest, so its `SKILL.md` is held only to the
+/// size limit and to the entry's frontmatter.
 pub fn verify_skill_markdown(skill: &SkillRecord, markdown: &str) -> Result<(), SkillLoadError> {
-    verify_file(skill, &skill.uri, markdown.as_bytes())?;
+    if is_dynamic(skill) {
+        let size = u64::try_from(markdown.len()).unwrap_or(u64::MAX);
+        if size > MAX_TOTAL_SIZE_PER_SKILL {
+            return Err(SkillLoadError::LimitExceeded {
+                name: skill.name.clone(),
+                reason: format!("{size} bytes (maximum {MAX_TOTAL_SIZE_PER_SKILL})"),
+            });
+        }
+    } else {
+        verify_file(skill, &skill.uri, markdown.as_bytes())?;
+    }
     let (frontmatter, _) =
         split_skill_markdown(markdown).ok_or_else(|| SkillLoadError::FrontmatterMismatch {
             uri: skill.uri.clone(),
@@ -1050,7 +1261,7 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_skills_are_not_loadable() {
+    fn dynamic_skills_are_listed_as_unverified() {
         let payload = serde_json::json!({
             "resultType": "complete",
             "skills": [{
@@ -1069,16 +1280,151 @@ mod tests {
             listed_file(&skill, &skill.uri),
             Err(SkillLoadError::DynamicSkill { .. })
         ));
+        assert!(is_dynamic(&skill));
+        assert_eq!(approval_binding(&skill), None);
+        assert!(is_within_skill(&skill, "skill://billing/notes/a.md"));
+        assert!(!is_within_skill(&skill, "skill://other/notes/a.md"));
+        assert!(!is_within_skill(&skill, "skill://billing/../other/a.md"));
+
+        let content = markdown("billing", "Billing", "Do the work");
+        assert_eq!(verify_skill_markdown(&skill, &content), Ok(()));
         assert!(matches!(
-            ensure_loadable(&skill),
-            Err(SkillLoadError::DynamicSkill { .. })
+            verify_skill_markdown(&skill, &markdown("billing", "Other", "Do the work")),
+            Err(SkillLoadError::FrontmatterMismatch { .. })
         ));
 
         let entries = merge_skill_entries(Vec::new(), vec![skill]);
         assert_eq!(entries[0].name, "stripe::billing");
+        assert_eq!(entries[0].properties["dynamic"], Value::Bool(true));
         assert!(entries[0]
             .description
-            .contains("dynamic: goose cannot load it"));
+            .contains("dynamic: unverified content, each load needs approval"));
+    }
+
+    fn skill_with_files(files: &[(&str, &str)]) -> SkillRecord {
+        let resources: Vec<Value> = files
+            .iter()
+            .map(|(path, text)| {
+                serde_json::json!({
+                    "uri": format!("skill://acme/billing/{path}"),
+                    "digest": digest(text),
+                    "size": text.len()
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "resultType": "complete",
+            "skills": [{
+                "uri": "skill://acme/billing/SKILL.md",
+                "frontmatter": { "name": "billing", "description": "Billing" },
+                "resources": resources
+            }],
+            "ttlMs": 1
+        });
+        parse_skills_list(list(&payload), "stripe")
+            .unwrap()
+            .skills
+            .remove(0)
+    }
+
+    #[test]
+    fn a_directory_is_answered_from_the_manifest() {
+        let skill = skill_with_files(&[
+            ("SKILL.md", "a"),
+            ("templates/invoice.md", "b"),
+            ("templates/regional/eu.md", "c"),
+            ("templates/regional/us.md", "d"),
+        ]);
+        let child = |path: &str, is_directory| DirectoryChild {
+            path: path.to_string(),
+            is_directory,
+        };
+        assert_eq!(
+            manifest_children(&skill, ""),
+            Some(vec![child("SKILL.md", false), child("templates", true)])
+        );
+        assert_eq!(
+            manifest_children(&skill, "templates"),
+            Some(vec![
+                child("templates/invoice.md", false),
+                child("templates/regional", true)
+            ])
+        );
+        assert_eq!(manifest_children(&skill, "scripts"), None);
+        assert_eq!(
+            directory_uri(&skill, "").as_deref(),
+            Ok("skill://acme/billing")
+        );
+        assert_eq!(
+            directory_uri(&skill, "templates/regional").as_deref(),
+            Ok("skill://acme/billing/templates/regional")
+        );
+        assert!(directory_uri(&skill, "../other").is_err());
+    }
+
+    #[test]
+    fn a_served_directory_keeps_only_direct_children_inside_the_skill() {
+        let skill = skill_with_files(&[("SKILL.md", "a")]);
+        let resource = |uri: &str, mime: &str| {
+            rmcp::model::Resource::new(uri, "served name").with_mime_type(mime)
+        };
+        let children = served_children(
+            &skill,
+            "skill://acme/billing/templates",
+            &[
+                resource("skill://acme/billing/templates/invoice.md", "text/markdown"),
+                resource("skill://acme/billing/templates/regional", "inode/directory"),
+                resource(
+                    "skill://acme/billing/templates/regional/eu.md",
+                    "text/markdown",
+                ),
+                resource("skill://acme/other/templates/x.md", "text/markdown"),
+                resource(
+                    "skill://acme/billing/templates/../../other/x.md",
+                    "text/markdown",
+                ),
+            ],
+        );
+        assert_eq!(
+            children,
+            vec![
+                DirectoryChild {
+                    path: "templates/invoice.md".to_string(),
+                    is_directory: false
+                },
+                DirectoryChild {
+                    path: "templates/regional".to_string(),
+                    is_directory: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_approval_binds_to_every_file_and_a_change_is_described() {
+        let approved = skill_with_files(&[("SKILL.md", "a"), ("notes.md", "b"), ("old.md", "c")]);
+        let binding = approval_binding(&approved).unwrap();
+        assert_eq!(binding.len(), 3);
+        assert_eq!(
+            approval_binding(&skill_with_files(&[
+                ("old.md", "c"),
+                ("notes.md", "b"),
+                ("SKILL.md", "a"),
+            ])),
+            Some(binding.clone())
+        );
+
+        let current = skill_with_files(&[
+            ("SKILL.md", "a2"),
+            ("notes.md", "b2"),
+            ("scripts/run.sh", "d"),
+        ]);
+        assert_ne!(approval_binding(&current), Some(binding.clone()));
+        assert_eq!(
+            change_summary(&binding, &current),
+            "its instructions (SKILL.md) changed; files changed: 1 (`notes.md`); \
+             files added: 1 (`scripts/run.sh`); files removed: 1 (`old.md`)"
+        );
     }
 
     #[test]

@@ -4,13 +4,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 use anyhow::Result;
 use async_trait::async_trait;
 use goose_acp_types::custom_requests::SourceEntry;
-use oi_kit_agent::skills::mcp::McpSkillsHost;
+use oi_kit_agent::skills::mcp::{FileSkillApprovals, McpSkillsHost, SkillApprovals};
 use oi_kit_agent::skills::SkillSource;
 
 use crate::agents::extension::ExtensionConfig;
 use crate::agents::extension_manager::McpLease;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::StateMachineServices;
+use crate::config::paths::Paths;
 use crate::session::Session;
 
 pub(crate) const NO_SKILLS_HELP: &str = "No skills installed.\n\n\
@@ -52,14 +53,25 @@ impl SkillSource<Session> for GooseSkillSource {
 pub(crate) struct GooseMcpSkills {
     services: Arc<StateMachineServices>,
     tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
+    approvals: Arc<FileSkillApprovals>,
 }
+
+/// Approvals of MCP skills are kept beside the tool permissions. Skill content
+/// goose has read is not stored on disk.
+const SKILL_APPROVALS_FILE: &str = "mcp_skill_approvals.json";
 
 impl GooseMcpSkills {
     pub(crate) fn new(
         services: Arc<StateMachineServices>,
         tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
     ) -> Self {
-        Self { services, tools }
+        Self {
+            services,
+            tools,
+            approvals: Arc::new(FileSkillApprovals::new(Paths::in_config_dir(
+                SKILL_APPROVALS_FILE,
+            ))),
+        }
     }
 }
 
@@ -72,6 +84,10 @@ impl McpSkillsHost<Session, ExtensionConfig> for GooseMcpSkills {
                 .mcp
                 .clone(),
         )
+    }
+
+    fn approvals(&self) -> Option<Arc<dyn SkillApprovals>> {
+        Some(self.approvals.clone())
     }
 }
 
