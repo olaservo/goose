@@ -66,6 +66,18 @@ pub trait ApprovalGate<S>: MaybeSend + MaybeSync {
         conversation: &Conversation,
         requests: &[&ToolRequest],
     ) -> Result<Vec<Option<String>>>;
+
+    /// The user answered a gated confirmation for `request` with "always
+    /// allow". The call is still allowed once; a gate may record a standing
+    /// decision of its own, about what it asked for and nothing else.
+    async fn always_allowed(
+        &self,
+        _session: &S,
+        _conversation: &Conversation,
+        _request: &ToolRequest,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub fn confirmation_response_message(tool_call_id: &str, permission: Permission) -> Message {
@@ -304,16 +316,22 @@ where
             }
             if confirmations.contains(id) {
                 if let Some(&permission) = answers.get(id) {
-                    let permission = match permission {
-                        Permission::AlwaysAllow if confirm_once.contains(id) => {
-                            &Permission::AllowOnce
-                        }
-                        permission => permission,
+                    let gated_always =
+                        matches!(permission, Permission::AlwaysAllow) && confirm_once.contains(id);
+                    let permission = if gated_always {
+                        &Permission::AllowOnce
+                    } else {
+                        permission
                     };
                     if legacy == Some(true)
                         && matches!(permission, Permission::AllowOnce | Permission::AlwaysAllow)
                     {
                         continue;
+                    }
+                    if gated_always {
+                        for gate in &self.gates {
+                            gate.always_allowed(session, conversation, request).await?;
+                        }
                     }
                     return self
                         .apply_user_answer(session, request, permission, emit)
