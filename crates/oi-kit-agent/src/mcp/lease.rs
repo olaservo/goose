@@ -2,7 +2,7 @@
 //! lease is unaffected by selection changes and tool-list changes; only a newly
 //! resolved lease sees them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,7 +26,8 @@ use super::{
     recover_mangled_tool_name, remove_untrusted_mcp_app_meta, ActionRequiredStream, Extension,
     ExtensionHost, ExtensionLoadResult, ExtensionSkills, ExtensionSlot, ExtensionSpec,
     GooseMcpAppToolAttachment, Runtime, SkillServiceError, ToolCallNotificationEmitter,
-    ToolCallResult, TOOL_CALL_NOTIFICATION_CHANNEL_CAPACITY,
+    ToolCallResult, MAX_DIRECTORY_ENTRIES, MAX_SKILL_LIST_PAGES,
+    TOOL_CALL_NOTIFICATION_CHANNEL_CAPACITY,
 };
 use crate::action_required_manager::ActionRequiredManager;
 use crate::extension::{name_to_key, ExtensionError, ExtensionInfo};
@@ -369,6 +370,82 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
             .ok_or_else(|| SkillServiceError::MissingResource {
                 uri: uri.to_string(),
             })
+    }
+
+    /// Whether `extension_name` declared `directoryRead`.
+    pub async fn serves_skill_directories(&self, extension_name: &str) -> bool {
+        self.start_skill_extension(extension_name)
+            .await
+            .is_ok_and(|extension| extension.client.supports_directory_read())
+    }
+
+    /// The direct children of a directory resource, from the extension that
+    /// serves the skill and only from that extension. Nothing is sent to a
+    /// server that did not declare `directoryRead`.
+    pub async fn read_skill_directory(
+        &self,
+        extension_name: &str,
+        uri: &str,
+        cancellation_token: CancellationToken,
+    ) -> Result<Vec<Resource>, SkillServiceError> {
+        let extension = self.start_skill_extension(extension_name).await?;
+        let unavailable = |reason: String| SkillServiceError::Unavailable {
+            name: uri.to_string(),
+            reason,
+        };
+        if !extension.client.supports_directory_read() {
+            return Err(unavailable(
+                "extension does not serve resources/directory/read".to_string(),
+            ));
+        }
+        let mut children = Vec::new();
+        let mut cursor = None;
+        let mut seen_cursors = HashSet::new();
+        loop {
+            let page = extension
+                .client
+                .read_resource_directory(
+                    &self.scope_id,
+                    uri,
+                    cursor.clone(),
+                    cancellation_token.clone(),
+                )
+                .await
+                .map_err(|error| match error {
+                    ServiceError::McpError(error) if error.code == ErrorCode::INVALID_PARAMS => {
+                        SkillServiceError::NotFound {
+                            name: uri.to_string(),
+                        }
+                    }
+                    other => unavailable(other.to_string()),
+                })?;
+            if page
+                .result_type
+                .as_ref()
+                .is_some_and(|result_type| !result_type.is_complete())
+            {
+                return Err(unavailable(
+                    "resources/directory/read resultType must be complete".to_string(),
+                ));
+            }
+            children.extend(page.resources);
+            if children.len() > MAX_DIRECTORY_ENTRIES {
+                return Err(unavailable(format!(
+                    "directory lists more than {MAX_DIRECTORY_ENTRIES} entries"
+                )));
+            }
+            match page.next_cursor {
+                Some(next)
+                    if seen_cursors.len() + 1 < MAX_SKILL_LIST_PAGES
+                        && seen_cursors.insert(next.clone()) =>
+                {
+                    cursor = Some(next)
+                }
+                Some(_) => return Err(unavailable("directory pagination did not end".to_string())),
+                None => break,
+            }
+        }
+        Ok(children)
     }
 
     pub async fn start(&self) -> Vec<ExtensionLoadResult> {

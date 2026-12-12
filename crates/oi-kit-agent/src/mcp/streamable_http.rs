@@ -581,6 +581,29 @@ impl McpClientTrait for OAuthStepUpClient {
         .await
     }
 
+    async fn read_resource_directory(
+        &self,
+        session_id: &str,
+        uri: &str,
+        next_cursor: Option<String>,
+        cancel_token: CancellationToken,
+    ) -> Result<rmcp::model::ReadResourceDirectoryResult, crate::mcp::client::Error> {
+        let session_id = session_id.to_string();
+        let uri = uri.to_string();
+        self.with_step_up_retry(move |client| {
+            let session_id = session_id.clone();
+            let uri = uri.clone();
+            let next_cursor = next_cursor.clone();
+            let cancel_token = cancel_token.clone();
+            Box::pin(async move {
+                client
+                    .read_resource_directory(&session_id, &uri, next_cursor, cancel_token)
+                    .await
+            })
+        })
+        .await
+    }
+
     async fn subscribe(&self) -> tokio::sync::mpsc::Receiver<rmcp::model::ServerNotification> {
         let (sender, receiver) = mpsc::channel(32);
         self.notification_subscribers.lock().await.push(sender);

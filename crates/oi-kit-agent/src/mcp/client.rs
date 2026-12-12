@@ -20,8 +20,9 @@ use rmcp::{
         GetSkillRequestParams, GetSkillResult, Implementation, InitializeRequestParams,
         InitializeResult, ListPromptsResult, ListResourcesResult, ListSkillsResult,
         ListToolsResult, Notification, PaginatedRequestParams, ProtocolVersion,
-        ReadResourceRequestParams, ReadResourceResult, Request, RequestId, RequestOptionalParam,
-        ServerNotification, ServerResult,
+        ReadResourceDirectoryRequest, ReadResourceDirectoryRequestParams,
+        ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResult, Request,
+        RequestId, RequestOptionalParam, ServerNotification, ServerResult,
     },
     service::{
         ClientInitializeError, ClientLifecycleMode, ClientServiceExt, PeerRequestOptions,
@@ -185,12 +186,32 @@ pub trait McpClientTrait: Send + Sync {
         Err(Error::TransportClosed)
     }
 
+    /// One page of `resources/directory/read`.
+    async fn read_resource_directory(
+        &self,
+        _session_id: &str,
+        _uri: &str,
+        _next_cursor: Option<String>,
+        _cancel_token: CancellationToken,
+    ) -> Result<ReadResourceDirectoryResult, Error> {
+        Err(Error::TransportClosed)
+    }
+
     /// Skill files are served over `resources/read`, so a server that declares
     /// the skills extension without resources cannot serve any skill.
     fn supports_skills(&self) -> bool {
         self.get_info().is_some_and(|info| {
             info.capabilities.resources.is_some() && info.capabilities.supports_skills()
         })
+    }
+
+    /// Clients must not call `resources/directory/read` unless the server
+    /// declared `directoryRead`.
+    fn supports_directory_read(&self) -> bool {
+        self.supports_skills()
+            && self
+                .get_info()
+                .is_some_and(|info| info.capabilities.supports_directory_read())
     }
 
     async fn subscribe(&self) -> mpsc::Receiver<ServerNotification> {
@@ -982,6 +1003,49 @@ impl McpClientTrait for McpClient {
         }
     }
 
+    async fn read_resource_directory(
+        &self,
+        session_id: &str,
+        uri: &str,
+        cursor: Option<String>,
+        cancel_token: CancellationToken,
+    ) -> Result<ReadResourceDirectoryResult, Error> {
+        let mut params = ReadResourceDirectoryRequestParams::new(uri);
+        if let Some(cursor) = cursor {
+            params = params.with_cursor(cursor);
+        }
+        let client = self.client.lock().await.clone();
+        if client
+            .peer_info()
+            .is_some_and(|info| !info.protocol_version.has_initialize())
+        {
+            client.service().set_session_id(session_id).await;
+            return tokio::select! {
+                result = client.read_resource_directory(params) => result,
+                _ = tokio::time::sleep(self.timeout) => Err(ServiceError::Timeout { timeout: self.timeout }),
+                _ = cancel_token.cancelled() => Err(ServiceError::Cancelled { reason: None }),
+            };
+        }
+        drop(client);
+
+        let res = self
+            .send_request_with_context(
+                session_id,
+                None,
+                None,
+                ClientRequest::ReadResourceDirectoryRequest(ReadResourceDirectoryRequest::new(
+                    params,
+                )),
+                cancel_token,
+            )
+            .await?;
+
+        match res {
+            ServerResult::ListResourcesResult(result) => Ok(result),
+            _ => Err(ServiceError::UnexpectedResponse),
+        }
+    }
+
     async fn get_prompt(
         &self,
         session_id: &str,
@@ -1181,6 +1245,15 @@ fn inject_session_context_into_request(
                 None,
             );
             ClientRequest::ListSkillsRequest(req)
+        }
+        ClientRequest::ReadResourceDirectoryRequest(mut req) => {
+            req.extensions = inject_session_context_into_extensions(
+                req.extensions,
+                session_id,
+                working_dir,
+                None,
+            );
+            ClientRequest::ReadResourceDirectoryRequest(req)
         }
         ClientRequest::GetSkillRequest(mut req) => {
             req.extensions = inject_session_context_into_extensions(

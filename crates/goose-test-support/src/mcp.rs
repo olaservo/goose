@@ -8,10 +8,11 @@ use rmcp::model::{
     Annotations, CallToolResult, ContentBlock, ElicitRequestParams, ElicitationAction,
     ElicitationSchema, GetSkillRequestParams, GetSkillResult, Implementation, InitializeResult,
     ListSkillsResult, MetaObject, PaginatedRequestParams, PrimitiveSchemaDefinition,
-    ProgressNotificationParam, ProgressToken, ProtocolVersion, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, RequestMetaObject, ResourceContents, Role,
-    ServerCapabilities, ServerConfig, Skill, SkillFrontmatter, SkillResource, SkillResources,
-    StringSchema, TextContent,
+    ProgressNotificationParam, ProgressToken, ProtocolVersion, ReadResourceDirectoryRequestParams,
+    ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, RequestMetaObject, Resource, ResourceContents, Role, ServerCapabilities,
+    ServerConfig, Skill, SkillFrontmatter, SkillResource, SkillResources, StringSchema,
+    TextContent,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::{
@@ -30,6 +31,7 @@ pub const APP_CARD_RESOURCE_URI: &str = "ui://fixture/card";
 pub const APP_CARD_HTML: &str = "<html><body>card</body></html>";
 
 pub const FIXTURE_SKILL_URI: &str = "skill://fixture-skill/SKILL.md";
+pub const FIXTURE_SKILL_DIRECTORY_URI: &str = "skill://fixture-skill";
 pub const FIXTURE_SKILL_MARKDOWN: &str =
     "---\nname: fixture-skill\ndescription: A skill served by the fixture\n---\n\nFollow the fixture steps.\n";
 
@@ -69,7 +71,8 @@ pub struct McpFixtureServer {
     /// Set by `change_tools`; `late_tool` is only published afterwards.
     tools_changed: Arc<AtomicBool>,
     tool_router: rmcp::handler::server::router::tool::ToolRouter<Self>,
-    /// Advertise `io.modelcontextprotocol/skills` and serve one skill.
+    /// Advertise `io.modelcontextprotocol/skills` with `directoryRead` and
+    /// serve one skill.
     serves_skills: bool,
 }
 
@@ -312,7 +315,7 @@ impl ServerHandler for McpFixtureServer {
             .enable_tool_list_changed()
             .enable_resources();
         let capabilities = if self.serves_skills {
-            capabilities.enable_skills().build()
+            capabilities.enable_skills_with_directory_read().build()
         } else {
             capabilities.build()
         };
@@ -359,6 +362,22 @@ impl ServerHandler for McpFixtureServer {
             ));
         }
         Ok(GetSkillResult::new(Self::fixture_skill()))
+    }
+
+    async fn read_resource_directory(
+        &self,
+        request: ReadResourceDirectoryRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceDirectoryResult, McpError> {
+        if request.uri != FIXTURE_SKILL_DIRECTORY_URI {
+            return Err(McpError::invalid_params(
+                format!("{} is not a directory resource", request.uri),
+                None,
+            ));
+        }
+        Ok(ReadResourceDirectoryResult::with_all_items(vec![
+            Resource::new(FIXTURE_SKILL_URI, "SKILL.md").with_mime_type("text/markdown"),
+        ]))
     }
 }
 

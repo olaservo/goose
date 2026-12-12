@@ -23,10 +23,12 @@ use goose::config::GooseMode;
 use goose::conversation::message::ActionRequiredData;
 use goose::session::SessionType;
 use goose_test_support::mcp::{
-    ContextReport, APP_CARD_HTML, APP_CARD_RESOURCE_URI, FIXTURE_SKILL_MARKDOWN, FIXTURE_SKILL_URI,
+    ContextReport, APP_CARD_HTML, APP_CARD_RESOURCE_URI, FIXTURE_SKILL_DIRECTORY_URI,
+    FIXTURE_SKILL_MARKDOWN, FIXTURE_SKILL_URI,
 };
 use goose_test_support::{McpFixture, FAKE_CODE};
 use oi_kit_agent::mcp::client::GooseMcpClientCapabilities;
+use oi_kit_agent::mcp::SkillServiceError;
 
 use test_case::test_case;
 
@@ -834,6 +836,26 @@ async fn skills_are_served_over_streamable_http() {
         panic!("expected SKILL.md as text");
     };
     assert_eq!(text, FIXTURE_SKILL_MARKDOWN);
+
+    assert!(lease.mcp.serves_skill_directories("fixture_http").await);
+    let children = lease
+        .mcp
+        .read_skill_directory(
+            "fixture_http",
+            FIXTURE_SKILL_DIRECTORY_URI,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].uri, FIXTURE_SKILL_URI);
+    assert!(matches!(
+        lease
+            .mcp
+            .read_skill_directory("fixture_http", FIXTURE_SKILL_URI, CancellationToken::new())
+            .await,
+        Err(SkillServiceError::NotFound { .. })
+    ));
 }
 
 #[tokio::test]

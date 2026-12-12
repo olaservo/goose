@@ -133,6 +133,8 @@ struct CachedSkills {
 pub const MAX_SKILL_LIST_PAGES: usize = 64;
 pub const MAX_LISTED_SKILLS_PER_EXTENSION: usize = 1024;
 pub const SKILL_LIST_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Bound on the children one `resources/directory/read` may list.
+pub const MAX_DIRECTORY_ENTRIES: usize = 1024;
 
 /// One extension's `skills/list` entries, as the server sent them.
 #[derive(Debug, Clone)]
